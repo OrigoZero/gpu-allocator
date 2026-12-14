@@ -123,7 +123,7 @@ pub(crate) fn render_allocation_reports_ui(
                 });
 
                 let resp = row.col(|ui| {
-                    ui.label(name);
+                    ui.label(&*name);
                 });
 
                 if backtrace.status() == BacktraceStatus::Captured {

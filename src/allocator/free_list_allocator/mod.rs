@@ -1,11 +1,5 @@
 #![deny(unsafe_code, clippy::unwrap_used)]
-#[cfg(feature = "std")]
-use alloc::sync::Arc;
-use alloc::{
-    borrow::ToOwned,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{sync::Arc, vec::Vec};
 #[cfg(feature = "std")]
 use std::backtrace::Backtrace;
 #[cfg(all(feature = "std", not(feature = "hashbrown")))]
@@ -37,7 +31,7 @@ pub(crate) struct MemoryChunk {
     pub(crate) size: u64,
     pub(crate) offset: u64,
     pub(crate) allocation_type: AllocationType,
-    pub(crate) name: Option<String>,
+    pub(crate) name: Option<Arc<str>>,
     /// Only used if [`crate::AllocatorDebugSettings::store_stack_traces`] is [`true`]
     #[cfg(feature = "std")]
     pub(crate) backtrace: Arc<Backtrace>,
@@ -257,7 +251,7 @@ impl SubAllocator for FreeListAllocator {
                     size: best_aligned_size,
                     offset: free_chunk.offset,
                     allocation_type,
-                    name: Some(name.to_string()),
+                    name: Some(Arc::from(name)),
                     #[cfg(feature = "std")]
                     backtrace,
                     prev: free_chunk.prev,
@@ -287,7 +281,7 @@ impl SubAllocator for FreeListAllocator {
                 .ok_or_else(|| AllocationError::Internal("Invalid chunk reference.".into()))?;
 
             chunk.allocation_type = allocation_type;
-            chunk.name = Some(name.to_string());
+            chunk.name = Some(Arc::from(name));
             #[cfg(feature = "std")]
             {
                 chunk.backtrace = backtrace;
@@ -376,8 +370,7 @@ impl SubAllocator for FreeListAllocator {
             if chunk.allocation_type == AllocationType::Free {
                 continue;
             }
-            let empty = "".to_string();
-            let name = chunk.name.as_ref().unwrap_or(&empty);
+            let name = chunk.name.as_deref().unwrap_or("");
             let backtrace_info;
             #[cfg(feature = "std")]
             {
@@ -424,7 +417,7 @@ impl SubAllocator for FreeListAllocator {
                 name: chunk
                     .name
                     .clone()
-                    .unwrap_or_else(|| "<Unnamed FreeList allocation>".to_owned()),
+                    .unwrap_or_else(|| Arc::from("<Unnamed FreeList allocation>")),
                 offset: chunk.offset,
                 size: chunk.size,
                 #[cfg(feature = "visualizer")]
