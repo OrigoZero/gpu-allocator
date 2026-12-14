@@ -1,4 +1,3 @@
-#[cfg(feature = "std")]
 use alloc::sync::Arc;
 use alloc::{fmt, string::String, vec::Vec};
 use core::ops::Range;
@@ -37,8 +36,9 @@ impl AllocationType {
 /// Describes an allocation in the [`AllocatorReport`].
 #[derive(Clone)]
 pub struct AllocationReport {
-    /// The name provided to the `allocate()` function.
-    pub name: String,
+    /// The name provided to the `allocate()` function, shared with the
+    /// allocation: a report copies a pointer to it, not its text.
+    pub name: Arc<str>,
     /// The offset in bytes of the allocation in its memory block.
     pub offset: u64,
     /// The size in bytes of the allocation.
@@ -73,7 +73,7 @@ pub struct AllocatorReport {
 impl fmt::Debug for AllocationReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = if !self.name.is_empty() {
-            self.name.as_str()
+            &*self.name
         } else {
             "--"
         };

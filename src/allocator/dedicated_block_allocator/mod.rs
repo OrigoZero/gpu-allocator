@@ -1,11 +1,5 @@
 #![deny(unsafe_code, clippy::unwrap_used)]
-#[cfg(feature = "std")]
-use alloc::sync::Arc;
-use alloc::{
-    borrow::ToOwned,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{sync::Arc, vec::Vec};
 #[cfg(feature = "std")]
 use std::backtrace::Backtrace;
 
@@ -22,7 +16,7 @@ pub(crate) struct DedicatedBlockAllocator {
     size: u64,
     allocated: u64,
     /// Only used if [`crate::AllocatorDebugSettings::store_stack_traces`] is [`true`]
-    name: Option<String>,
+    name: Option<Arc<str>>,
     #[cfg(feature = "std")]
     backtrace: Arc<Backtrace>,
 }
@@ -61,7 +55,7 @@ impl SubAllocator for DedicatedBlockAllocator {
         }
 
         self.allocated = size;
-        self.name = Some(name.to_string());
+        self.name = Some(Arc::from(name));
         #[cfg(feature = "std")]
         {
             self.backtrace = backtrace;
@@ -100,8 +94,7 @@ impl SubAllocator for DedicatedBlockAllocator {
         memory_type_index: usize,
         memory_block_index: usize,
     ) {
-        let empty = "".to_string();
-        let name = self.name.as_ref().unwrap_or(&empty);
+        let name = self.name.as_deref().unwrap_or("");
         let backtrace_info;
         #[cfg(feature = "std")]
         {
@@ -139,7 +132,7 @@ impl SubAllocator for DedicatedBlockAllocator {
             name: self
                 .name
                 .clone()
-                .unwrap_or_else(|| "<Unnamed Dedicated allocation>".to_owned()),
+                .unwrap_or_else(|| Arc::from("<Unnamed Dedicated allocation>")),
             offset: 0,
             size: self.size,
             #[cfg(feature = "visualizer")]
