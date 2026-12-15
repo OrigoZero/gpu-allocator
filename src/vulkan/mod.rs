@@ -750,7 +750,6 @@ pub fn memory_property_preferences(location: MemoryLocation) -> &'static [vk::Me
     ];
     const GPU_TO_CPU: &[vk::MemoryPropertyFlags] = &[
         all(&[HOST_VISIBLE, COHERENT, CACHED]),
-        all(&[HOST_VISIBLE, CACHED]),
         all(&[HOST_VISIBLE, COHERENT]),
     ];
     const UNKNOWN: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::empty()];
