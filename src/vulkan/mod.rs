@@ -717,11 +717,106 @@ impl MemoryType {
     }
 }
 
+/// The memory property flags an allocation for `location` looks for, in the
+/// order it looks: the allocation takes the first memory type that holds
+/// every flag of an entry and that its requirements permit.
+///
+/// A readback ([`MemoryLocation::GpuToCpu`]) takes host-cached memory before
+/// uncached memory, coherent or not: the host reads uncached memory a word at
+/// a time from the bus, tens of times slower than from its cache, and a device
+/// that shares its memory with the host (an integrated GPU, a phone) often
+/// states its cached host-visible type without `HOST_COHERENT`. An allocation
+/// in a type without `HOST_COHERENT` is invalidated before the host reads what
+/// the device wrote (`vkInvalidateMappedMemoryRanges`), and
+/// [`Allocation::memory_properties`] states which kind it took.
+pub fn memory_property_preferences(location: MemoryLocation) -> &'static [vk::MemoryPropertyFlags] {
+    const fn all(flags: &[vk::MemoryPropertyFlags]) -> vk::MemoryPropertyFlags {
+        let mut raw = 0;
+        let mut i = 0;
+        while i < flags.len() {
+            raw |= flags[i].as_raw();
+            i += 1;
+        }
+        vk::MemoryPropertyFlags::from_raw(raw)
+    }
+    const HOST_VISIBLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+    const COHERENT: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_COHERENT;
+    const CACHED: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_CACHED;
+    const DEVICE_LOCAL: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    const GPU_ONLY: &[vk::MemoryPropertyFlags] = &[DEVICE_LOCAL];
+    const CPU_TO_GPU: &[vk::MemoryPropertyFlags] = &[
+        all(&[HOST_VISIBLE, COHERENT, DEVICE_LOCAL]),
+        all(&[HOST_VISIBLE, COHERENT]),
+    ];
+    const GPU_TO_CPU: &[vk::MemoryPropertyFlags] = &[
+        all(&[HOST_VISIBLE, COHERENT, CACHED]),
+        all(&[HOST_VISIBLE, CACHED]),
+        all(&[HOST_VISIBLE, COHERENT]),
+    ];
+    const UNKNOWN: &[vk::MemoryPropertyFlags] = &[vk::MemoryPropertyFlags::empty()];
+    match location {
+        MemoryLocation::GpuOnly => GPU_ONLY,
+        MemoryLocation::CpuToGpu => CPU_TO_GPU,
+        MemoryLocation::GpuToCpu => GPU_TO_CPU,
+        MemoryLocation::Unknown => UNKNOWN,
+    }
+}
+
+/// The index of the memory type of `memory_types` an allocation for
+/// `location` takes when its requirements permit the types of
+/// `memory_type_bits`: the first that holds an entry of
+/// [`memory_property_preferences`], taken in order. `None` when no permitted
+/// type holds any entry.
+pub fn find_memory_type_index(
+    memory_types: &[vk::MemoryType],
+    memory_type_bits: u32,
+    location: MemoryLocation,
+) -> Option<u32> {
+    memory_property_preferences(location)
+        .iter()
+        .find_map(|&flags| {
+            memory_types
+                .iter()
+                .enumerate()
+                .find(|(i, memory_type)| {
+                    (1 << i) & memory_type_bits != 0 && memory_type.property_flags.contains(flags)
+                })
+                .map(|(i, _)| i as u32)
+        })
+}
+
+/// `requirements` with its alignment and size raised to whole units of
+/// `non_coherent_atom_size` when memory of `flags` is host visible and not
+/// host coherent, so every flush and invalidate of the allocation, rounded
+/// out to whole atoms as Vulkan asks, stays inside the allocation. `None` for
+/// memory of any other kind, whose allocations take `requirements` as they
+/// are.
+pub fn non_coherent_requirements(
+    flags: vk::MemoryPropertyFlags,
+    non_coherent_atom_size: u64,
+    requirements: &vk::MemoryRequirements,
+) -> Option<vk::MemoryRequirements> {
+    if !flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        || flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+    {
+        return None;
+    }
+    let atom = non_coherent_atom_size.max(1);
+    Some(vk::MemoryRequirements {
+        alignment: requirements.alignment.max(atom),
+        size: requirements.size.div_ceil(atom) * atom,
+        ..*requirements
+    })
+}
+
 pub struct Allocator {
     pub(crate) memory_types: Vec<MemoryType>,
     pub(crate) memory_heaps: Vec<vk::MemoryHeap>,
     device: ash::Device,
     pub(crate) buffer_image_granularity: u64,
+    /// The device's `nonCoherentAtomSize`: the unit a flush or invalidate of
+    /// host-visible memory that is not host coherent covers.
+    pub(crate) non_coherent_atom_size: u64,
     pub(crate) debug_settings: AllocatorDebugSettings,
     allocation_sizes: AllocationSizes,
 }
@@ -799,6 +894,7 @@ impl Allocator {
             memory_heaps,
             device: desc.device.clone(),
             buffer_image_granularity: granularity,
+            non_coherent_atom_size: physical_device_properties.limits.non_coherent_atom_size,
             debug_settings: desc.debug_settings,
             allocation_sizes: desc.allocation_sizes,
         })
@@ -831,40 +927,23 @@ impl Allocator {
             return Err(AllocationError::InvalidAllocationCreateDesc);
         }
 
-        let mem_loc_preferred_bits = match desc.location {
-            MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            MemoryLocation::CpuToGpu => {
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::DEVICE_LOCAL
-            }
-            MemoryLocation::GpuToCpu => {
-                vk::MemoryPropertyFlags::HOST_VISIBLE
-                    | vk::MemoryPropertyFlags::HOST_COHERENT
-                    | vk::MemoryPropertyFlags::HOST_CACHED
-            }
-            MemoryLocation::Unknown => vk::MemoryPropertyFlags::empty(),
-        };
-        let mut memory_type_index_opt =
-            self.find_memorytype_index(&desc.requirements, mem_loc_preferred_bits);
-
-        if memory_type_index_opt.is_none() {
-            let mem_loc_required_bits = match desc.location {
-                MemoryLocation::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                MemoryLocation::CpuToGpu | MemoryLocation::GpuToCpu => {
-                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
-                }
-                MemoryLocation::Unknown => vk::MemoryPropertyFlags::empty(),
+        let memory_type_index =
+            match self.find_memorytype_index_for(&desc.requirements, desc.location) {
+                Some(x) => x as usize,
+                None => return Err(AllocationError::NoCompatibleMemoryTypeFound),
             };
-
-            memory_type_index_opt =
-                self.find_memorytype_index(&desc.requirements, mem_loc_required_bits);
-        }
-
-        let memory_type_index = match memory_type_index_opt {
-            Some(x) => x as usize,
-            None => return Err(AllocationError::NoCompatibleMemoryTypeFound),
+        let atom_desc;
+        let desc = match self.requirements_in(memory_type_index, &desc.requirements) {
+            Some(requirements) => {
+                atom_desc = AllocationCreateDesc {
+                    requirements,
+                    ..desc.clone()
+                };
+                &atom_desc
+            }
+            None => desc,
         };
+        let size = desc.requirements.size;
 
         //Do not try to create a block if the heap is smaller than the required size (avoids validation warnings).
         let memory_type = &mut self.memory_types[memory_type_index];
@@ -961,6 +1040,32 @@ impl Allocator {
         }
     }
 
+    /// The first memory type `requirements` permits for `location`, taken
+    /// through [`memory_property_preferences`] in order.
+    fn find_memorytype_index_for(
+        &self,
+        requirements: &vk::MemoryRequirements,
+        location: MemoryLocation,
+    ) -> Option<u32> {
+        memory_property_preferences(location)
+            .iter()
+            .find_map(|&flags| self.find_memorytype_index(requirements, flags))
+    }
+
+    /// `requirements` as an allocation in `memory_type_index` takes them
+    /// ([`non_coherent_requirements`]).
+    fn requirements_in(
+        &self,
+        memory_type_index: usize,
+        requirements: &vk::MemoryRequirements,
+    ) -> Option<vk::MemoryRequirements> {
+        non_coherent_requirements(
+            self.memory_types[memory_type_index].memory_properties,
+            self.non_coherent_atom_size,
+            requirements,
+        )
+    }
+
     fn find_memorytype_index(
         &self,
         memory_req: &vk::MemoryRequirements,
@@ -1031,5 +1136,116 @@ impl Drop for Allocator {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_memory_type_index, non_coherent_requirements, MemoryLocation};
+    use ash::vk;
+
+    const DEVICE_LOCAL: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    const VISIBLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_VISIBLE;
+    const COHERENT: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_COHERENT;
+    const CACHED: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::HOST_CACHED;
+
+    fn types(flags: &[vk::MemoryPropertyFlags]) -> Vec<vk::MemoryType> {
+        flags
+            .iter()
+            .map(|&property_flags| vk::MemoryType {
+                property_flags,
+                heap_index: 0,
+            })
+            .collect()
+    }
+
+    /// A device that shares its memory with the host and states its cached
+    /// host-visible type without `HOST_COHERENT` (an Intel integrated GPU, a
+    /// Mali phone GPU): a readback takes the cached type.
+    #[test]
+    fn a_readback_takes_cached_memory_where_no_type_is_both_coherent_and_cached() {
+        let shared = types(&[
+            DEVICE_LOCAL | VISIBLE | COHERENT,
+            DEVICE_LOCAL | VISIBLE | CACHED,
+            DEVICE_LOCAL | VISIBLE | COHERENT,
+            DEVICE_LOCAL | VISIBLE | CACHED,
+        ]);
+        assert_eq!(
+            find_memory_type_index(&shared, 0b1111, MemoryLocation::GpuToCpu),
+            Some(1)
+        );
+        assert_eq!(
+            find_memory_type_index(&shared, 0b1100, MemoryLocation::GpuToCpu),
+            Some(3)
+        );
+        assert_eq!(
+            find_memory_type_index(&shared, 0b0101, MemoryLocation::GpuToCpu),
+            Some(0)
+        );
+        assert_eq!(
+            find_memory_type_index(&shared, 0b1111, MemoryLocation::CpuToGpu),
+            Some(0)
+        );
+    }
+
+    /// A type both coherent and cached comes before a cached one that is not
+    /// coherent, and an upload keeps to coherent memory.
+    #[test]
+    fn a_readback_takes_coherent_cached_memory_first() {
+        let discrete = types(&[
+            DEVICE_LOCAL,
+            VISIBLE | CACHED,
+            VISIBLE | COHERENT | CACHED,
+            DEVICE_LOCAL | VISIBLE | COHERENT,
+            VISIBLE | COHERENT,
+        ]);
+        assert_eq!(
+            find_memory_type_index(&discrete, 0b11111, MemoryLocation::GpuToCpu),
+            Some(2)
+        );
+        assert_eq!(
+            find_memory_type_index(&discrete, 0b11111, MemoryLocation::CpuToGpu),
+            Some(3)
+        );
+        assert_eq!(
+            find_memory_type_index(&discrete, 0b10011, MemoryLocation::CpuToGpu),
+            Some(4)
+        );
+        assert_eq!(
+            find_memory_type_index(&discrete, 0b11111, MemoryLocation::GpuOnly),
+            Some(0)
+        );
+        assert_eq!(
+            find_memory_type_index(&discrete, 0b00001, MemoryLocation::GpuToCpu),
+            None
+        );
+    }
+
+    /// An allocation in memory that is host visible and not host coherent
+    /// takes whole atoms, aligned to an atom; every other kind takes its
+    /// requirements as they are.
+    #[test]
+    fn non_coherent_memory_is_allocated_in_whole_atoms() {
+        let requirements = vk::MemoryRequirements {
+            size: 100,
+            alignment: 16,
+            memory_type_bits: 0b11,
+        };
+        let rounded = non_coherent_requirements(VISIBLE | CACHED, 64, &requirements).unwrap();
+        assert_eq!(
+            (rounded.size, rounded.alignment, rounded.memory_type_bits),
+            (128, 64, 0b11)
+        );
+        let large = vk::MemoryRequirements {
+            alignment: 256,
+            size: 512,
+            ..requirements
+        };
+        let kept = non_coherent_requirements(VISIBLE | CACHED, 64, &large).unwrap();
+        assert_eq!((kept.size, kept.alignment), (512, 256));
+        assert!(
+            non_coherent_requirements(VISIBLE | COHERENT | CACHED, 64, &requirements).is_none()
+        );
+        assert!(non_coherent_requirements(DEVICE_LOCAL, 64, &requirements).is_none());
     }
 }
