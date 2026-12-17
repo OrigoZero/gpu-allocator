@@ -55,6 +55,54 @@ pub struct MemoryBlockReport {
     /// The range of allocations in [`AllocatorReport::allocations`] that are associated
     /// to this memory block.
     pub allocations: Range<usize>,
+    /// The index of the memory type the block was allocated from.
+    pub memory_type_index: usize,
+    /// The kind of memory the block holds.
+    pub memory: MemoryKind,
+    /// Whether the block was made for one allocation alone (a dedicated
+    /// allocation, or one larger than the blocks allocations share), so no
+    /// other allocation is placed in it.
+    pub dedicated: bool,
+    /// The address of the block's first byte in the process, where the
+    /// allocator maps the block whole: a block of host-visible memory on
+    /// Vulkan. `None` for a block the allocator does not map.
+    pub mapped_address: Option<usize>,
+}
+
+/// The kind of memory a block holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryKind {
+    /// Memory local to the device, which it reads and writes fastest.
+    pub device_local: bool,
+    /// Memory the host can map, to write or read it.
+    pub host_visible: bool,
+    /// Host-visible memory the host caches, which it reads back fast.
+    pub host_cached: bool,
+}
+
+impl MemoryKind {
+    /// The kind of memory an allocator of a backend that states each memory
+    /// type by its location gives `location`.
+    #[cfg(any(feature = "d3d12", feature = "metal"))]
+    pub(crate) fn of_location(location: crate::MemoryLocation) -> Self {
+        use crate::MemoryLocation;
+        match location {
+            MemoryLocation::GpuOnly => Self {
+                device_local: true,
+                ..Self::default()
+            },
+            MemoryLocation::CpuToGpu => Self {
+                host_visible: true,
+                ..Self::default()
+            },
+            MemoryLocation::GpuToCpu => Self {
+                host_visible: true,
+                host_cached: true,
+                ..Self::default()
+            },
+            MemoryLocation::Unknown => Self::default(),
+        }
+    }
 }
 
 /// A report that can be generated for informational purposes using `Allocator::generate_report()`.

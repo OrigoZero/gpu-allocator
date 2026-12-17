@@ -229,7 +229,7 @@ pub use result::*;
 
 pub(crate) mod allocator;
 
-pub use allocator::{AllocationReport, AllocatorReport, MemoryBlockReport};
+pub use allocator::{AllocationReport, AllocatorReport, MemoryBlockReport, MemoryKind};
 
 #[cfg(feature = "visualizer")]
 pub mod visualizer;
