@@ -15,8 +15,8 @@ pub use visualizer::AllocatorVisualizer;
 
 use crate::{
     allocator::{
-        AllocationType, AllocatorReport, DedicatedBlockAllocator, FreeListAllocator,
-        MemoryBlockReport, SubAllocator,
+        AllocationReport, AllocationType, AllocatorReport, DedicatedBlockAllocator,
+        FreeListAllocator, MemoryBlockReport, MemoryKind, SubAllocator,
     },
     ActiveBlocks, AllocationError, AllocationSizes, AllocatorDebugSettings, BlockClass,
     MemoryLocation, Result,
@@ -467,6 +467,42 @@ pub(crate) struct MemoryType {
 }
 
 impl MemoryType {
+    /// The kind of memory this type holds, as its properties state it.
+    fn memory_kind(&self) -> MemoryKind {
+        MemoryKind {
+            device_local: self
+                .memory_properties
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            host_visible: self
+                .memory_properties
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE),
+            host_cached: self
+                .memory_properties
+                .contains(vk::MemoryPropertyFlags::HOST_CACHED),
+        }
+    }
+
+    /// Report each block this type holds after the ones in `blocks`, and
+    /// the allocations in it after the ones in `allocations`.
+    fn report_blocks(
+        &self,
+        allocations: &mut Vec<AllocationReport>,
+        blocks: &mut Vec<MemoryBlockReport>,
+    ) {
+        for block in self.memory_blocks.iter().flatten() {
+            let first_allocation = allocations.len();
+            allocations.extend(block.sub_allocator.report_allocations());
+            blocks.push(MemoryBlockReport {
+                size: block.size,
+                allocations: first_allocation..allocations.len(),
+                memory_type_index: self.memory_type_index,
+                memory: self.memory_kind(),
+                dedicated: !block.sub_allocator.supports_general_allocations(),
+                mapped_address: block.mapped_ptr.as_ref().map(|p| p.0.as_ptr() as usize),
+            });
+        }
+    }
+
     fn allocate(
         &mut self,
         device: &ash::Device,
@@ -1083,21 +1119,12 @@ impl Allocator {
     pub fn generate_report(&self) -> AllocatorReport {
         let mut allocations = vec![];
         let mut blocks = vec![];
-        let mut total_capacity_bytes = 0;
-
         for memory_type in &self.memory_types {
-            for block in memory_type.memory_blocks.iter().flatten() {
-                total_capacity_bytes += block.size;
-                let first_allocation = allocations.len();
-                allocations.extend(block.sub_allocator.report_allocations());
-                blocks.push(MemoryBlockReport {
-                    size: block.size,
-                    allocations: first_allocation..allocations.len(),
-                });
-            }
+            memory_type.report_blocks(&mut allocations, &mut blocks);
         }
 
         let total_allocated_bytes = allocations.iter().map(|report| report.size).sum();
+        let total_capacity_bytes = blocks.iter().map(|block| block.size).sum();
 
         AllocatorReport {
             allocations,
@@ -1141,7 +1168,13 @@ impl Drop for Allocator {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_memory_type_index, non_coherent_requirements, MemoryLocation};
+    use super::{
+        find_memory_type_index, non_coherent_requirements, MemoryBlock, MemoryLocation, MemoryType,
+        SendSyncPtr,
+    };
+    use crate::allocator::{DedicatedBlockAllocator, FreeListAllocator};
+    use crate::{ActiveBlocks, BlockClass};
+    use alloc::boxed::Box;
     use ash::vk;
 
     const DEVICE_LOCAL: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
@@ -1247,5 +1280,104 @@ mod tests {
             non_coherent_requirements(VISIBLE | COHERENT | CACHED, 64, &requirements).is_none()
         );
         assert!(non_coherent_requirements(DEVICE_LOCAL, 64, &requirements).is_none());
+    }
+
+    /// A block made from a host-visible type, which the allocator maps whole,
+    /// is reported with the address it is mapped at, the kind of its memory
+    /// and its type; a block one allocation has to itself is reported as
+    /// dedicated; a device-local block is mapped nowhere.
+    #[test]
+    fn a_report_states_where_each_block_is_mapped_and_what_memory_it_holds() {
+        let block = |size: u64, mapped_at: Option<usize>, dedicated: bool| MemoryBlock {
+            device_memory: vk::DeviceMemory::null(),
+            size,
+            mapped_ptr: mapped_at
+                .and_then(|at| core::ptr::NonNull::new(at as *mut core::ffi::c_void))
+                .map(SendSyncPtr),
+            sub_allocator: if dedicated {
+                Box::new(DedicatedBlockAllocator::new(size))
+            } else {
+                Box::new(FreeListAllocator::new(size))
+            },
+            class: BlockClass::General,
+            kept_as_last: false,
+            #[cfg(feature = "visualizer")]
+            dedicated_allocation: dedicated,
+        };
+        let memory_type = |index: usize,
+                           memory_properties: vk::MemoryPropertyFlags,
+                           blocks: Vec<Option<MemoryBlock>>| MemoryType {
+            memory_blocks: blocks,
+            memory_properties,
+            memory_type_index: index,
+            heap_index: 0,
+            mappable: memory_properties.contains(VISIBLE),
+            active_blocks: ActiveBlocks::default(),
+            buffer_device_address: false,
+        };
+        let upload = memory_type(
+            3,
+            DEVICE_LOCAL | VISIBLE | COHERENT,
+            vec![
+                Some(block(4 << 20, Some(0x25a8_11a0_0000), false)),
+                None,
+                Some(block(48 << 20, Some(0x25b3_5d90_0000), true)),
+            ],
+        );
+        let readback = memory_type(
+            5,
+            VISIBLE | COHERENT | CACHED,
+            vec![Some(block(1 << 20, Some(0x7f00_0000), false))],
+        );
+        let device = memory_type(0, DEVICE_LOCAL, vec![Some(block(8 << 20, None, false))]);
+        let (mut allocations, mut blocks) = (vec![], vec![]);
+        for memory_type in [&upload, &readback, &device] {
+            memory_type.report_blocks(&mut allocations, &mut blocks);
+        }
+        let stated: Vec<_> = blocks
+            .iter()
+            .map(|b| {
+                (
+                    b.size,
+                    b.memory_type_index,
+                    b.mapped_address,
+                    b.dedicated,
+                    (
+                        b.memory.device_local,
+                        b.memory.host_visible,
+                        b.memory.host_cached,
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stated,
+            vec![
+                (
+                    4 << 20,
+                    3,
+                    Some(0x25a8_11a0_0000),
+                    false,
+                    (true, true, false)
+                ),
+                (
+                    48 << 20,
+                    3,
+                    Some(0x25b3_5d90_0000),
+                    true,
+                    (true, true, false)
+                ),
+                (1 << 20, 5, Some(0x7f00_0000), false, (false, true, true)),
+                (8 << 20, 0, None, false, (true, false, false)),
+            ]
+        );
+        assert_eq!(
+            blocks.last().map(|b| b.allocations.end),
+            Some(allocations.len()),
+            "each block names its allocations, after the ones before it"
+        );
+        assert!(blocks
+            .windows(2)
+            .all(|pair| pair[0].allocations.end == pair[1].allocations.start));
     }
 }

@@ -22,7 +22,7 @@ pub use visualizer::AllocatorVisualizer;
 use crate::{
     allocator::{
         AllocationType, AllocatorReport, DedicatedBlockAllocator, FreeListAllocator,
-        MemoryBlockReport, SubAllocator,
+        MemoryBlockReport, MemoryKind, SubAllocator,
     },
     ActiveBlocks, AllocationError, AllocationSizes, AllocatorDebugSettings, BlockClass,
     MemoryLocation, Result,
@@ -605,6 +605,10 @@ impl Allocator {
                 blocks.push(MemoryBlockReport {
                     size: block.size,
                     allocations: first_allocation..allocations.len(),
+                    memory_type_index: memory_type.memory_type_index,
+                    memory: MemoryKind::of_location(memory_type.memory_location),
+                    dedicated: !block.sub_allocator.supports_general_allocations(),
+                    mapped_address: None,
                 });
             }
         }
